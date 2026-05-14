@@ -44,6 +44,12 @@ Inspect a transaction and its PSP attempts:
 curl -s http://localhost:8080/transactions/{transactionId}
 ```
 
+List recent transactions with pagination:
+
+```bash
+curl -s 'http://localhost:8080/transactions?page=0&size=20'
+```
+
 View recovery metrics:
 
 ```bash
