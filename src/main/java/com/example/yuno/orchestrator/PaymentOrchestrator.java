@@ -1,14 +1,17 @@
 package com.example.yuno.orchestrator;
 
+import com.example.yuno.metrics.PspHealthService;
 import com.example.yuno.model.FailureCode;
 import com.example.yuno.model.PaymentAttempt;
 import com.example.yuno.model.PaymentRequest;
 import com.example.yuno.model.PaymentResponse;
 import com.example.yuno.model.PaymentStatus;
 import com.example.yuno.model.PspResult;
+import com.example.yuno.model.TransactionEventType;
 import com.example.yuno.model.TransactionRecord;
 import com.example.yuno.psp.PspClient;
 import com.example.yuno.psp.PspRegistry;
+import com.example.yuno.store.EventStore;
 import com.example.yuno.store.TransactionStore;
 import org.springframework.stereotype.Service;
 
@@ -21,11 +24,21 @@ public class PaymentOrchestrator {
     private final PspRegistry pspRegistry;
     private final TransactionStore transactionStore;
     private final RetryPolicy retryPolicy;
+    private final EventStore eventStore;
+    private final PspHealthService pspHealthService;
 
-    public PaymentOrchestrator(PspRegistry pspRegistry, TransactionStore transactionStore, RetryPolicy retryPolicy) {
+    public PaymentOrchestrator(
+            PspRegistry pspRegistry,
+            TransactionStore transactionStore,
+            RetryPolicy retryPolicy,
+            EventStore eventStore,
+            PspHealthService pspHealthService
+    ) {
         this.pspRegistry = pspRegistry;
         this.transactionStore = transactionStore;
         this.retryPolicy = retryPolicy;
+        this.eventStore = eventStore;
+        this.pspHealthService = pspHealthService;
     }
 
     public PaymentResponse authorize(PaymentRequest request) {
@@ -37,16 +50,23 @@ public class PaymentOrchestrator {
     private PaymentResponse processNewTransaction(PaymentRequest request) {
         TransactionRecord record = new TransactionRecord("txn-" + UUID.randomUUID(), request);
         transactionStore.save(record);
+        eventStore.append(record.transactionId(), record.orderId(), TransactionEventType.INITIATED, null, null, "authorization started");
 
-        PspClient primary = pspRegistry.primaryFor(request.paymentMethod());
+        List<PspClient> orderedPsps = pspHealthService.orderByHealth(pspRegistry.supporting(request.paymentMethod()));
+        PspClient primary = orderedPsps.stream()
+                .findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("No PSP supports " + request.paymentMethod()));
         int attemptNumber = 1;
 
         attemptNumber = tryPsp(record, request, primary, attemptNumber);
         if (isTerminal(record) || attemptNumber > retryPolicy.maxAttempts()) {
+            appendTerminalEvent(record);
             return toResponse(record);
         }
 
-        List<PspClient> backups = pspRegistry.backupsFor(request.paymentMethod(), primary.id());
+        List<PspClient> backups = orderedPsps.stream()
+                .filter(psp -> !psp.id().equals(primary.id()))
+                .toList();
         for (PspClient backup : backups) {
             attemptNumber = tryPsp(record, request, backup, attemptNumber);
             if (isTerminal(record) || attemptNumber > retryPolicy.maxAttempts()) {
@@ -54,6 +74,7 @@ public class PaymentOrchestrator {
             }
         }
 
+        appendTerminalEvent(record);
         return toResponse(record);
     }
 
@@ -61,7 +82,10 @@ public class PaymentOrchestrator {
         while (attemptNumber <= retryPolicy.maxAttempts()) {
             int attemptsOnCurrentPsp = attemptsForPsp(record, psp.id());
             if (attemptsOnCurrentPsp > 0) {
+                eventStore.append(record.transactionId(), record.orderId(), TransactionEventType.RETRYING, psp.id(), attemptNumber, "retrying same PSP after transient failure");
                 sleepBeforeRetry(attemptNumber);
+            } else if (attemptNumber > 1) {
+                eventStore.append(record.transactionId(), record.orderId(), TransactionEventType.RETRYING, psp.id(), attemptNumber, "failing over to backup PSP");
             }
 
             PspResult result = psp.authorize(request);
@@ -89,6 +113,22 @@ public class PaymentOrchestrator {
             }
         }
         return attemptNumber;
+    }
+
+    private void appendTerminalEvent(TransactionRecord record) {
+        TransactionEventType type = switch (record.finalStatus()) {
+            case APPROVED -> TransactionEventType.SUCCEEDED;
+            case DECLINED -> TransactionEventType.PERMANENTLY_FAILED;
+            case FAILED -> TransactionEventType.FAILED;
+        };
+        eventStore.append(
+                record.transactionId(),
+                record.orderId(),
+                type,
+                record.finalPsp(),
+                record.attempts().size(),
+                "authorization finished with " + record.finalStatus()
+        );
     }
 
     private void sleepBeforeRetry(int attemptNumber) {

@@ -1,11 +1,15 @@
 package com.example.yuno.api;
 
 import com.example.yuno.metrics.RecoveryReportService;
+import com.example.yuno.model.DisasterReplaySummary;
 import com.example.yuno.model.PaymentMethod;
 import com.example.yuno.model.PaymentRequest;
 import com.example.yuno.model.PaymentResponse;
 import com.example.yuno.model.SimulationSummary;
 import com.example.yuno.orchestrator.PaymentOrchestrator;
+import com.example.yuno.psp.PspMode;
+import com.example.yuno.psp.PspRegistry;
+import com.example.yuno.store.EventStore;
 import com.example.yuno.store.TransactionStore;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -22,15 +26,21 @@ public class SimulationController {
     private final PaymentOrchestrator orchestrator;
     private final RecoveryReportService recoveryReportService;
     private final TransactionStore transactionStore;
+    private final PspRegistry pspRegistry;
+    private final EventStore eventStore;
 
     public SimulationController(
             PaymentOrchestrator orchestrator,
             RecoveryReportService recoveryReportService,
-            TransactionStore transactionStore
+            TransactionStore transactionStore,
+            PspRegistry pspRegistry,
+            EventStore eventStore
     ) {
         this.orchestrator = orchestrator;
         this.recoveryReportService = recoveryReportService;
         this.transactionStore = transactionStore;
+        this.pspRegistry = pspRegistry;
+        this.eventStore = eventStore;
     }
 
     @PostMapping("/simulate/batch")
@@ -41,6 +51,7 @@ public class SimulationController {
     ) {
         if (reset) {
             transactionStore.clear();
+            eventStore.clear();
         }
 
         Random random = new Random(seed);
@@ -65,6 +76,70 @@ public class SimulationController {
                 sampleIds,
                 recoveryReportService.buildReport()
         );
+    }
+
+    @PostMapping("/simulate/loja-veloz")
+    public DisasterReplaySummary replayLojaVelozDisaster(
+            @RequestParam(defaultValue = "300") int count,
+            @RequestParam(defaultValue = "20240514") long seed,
+            @RequestParam(defaultValue = "true") boolean reset
+    ) {
+        if (reset) {
+            transactionStore.clear();
+            eventStore.clear();
+        }
+
+        Random random = new Random(seed);
+        List<String> sampleIds = new ArrayList<>();
+        try {
+            for (int index = 1; index <= count; index++) {
+                double saleHour = ((double) (index - 1) / Math.max(1, count)) * 6.0;
+                applyLojaVelozPspModes(saleHour);
+
+                PaymentResponse response = orchestrator.authorize(new PaymentRequest(
+                        "loja-veloz-order-" + seed + "-" + index,
+                        amount(random),
+                        currency(random),
+                        paymentMethod(random),
+                        "loja-veloz-idem-" + seed + "-" + index
+                ));
+                if (sampleIds.size() < 10) {
+                    sampleIds.add(response.transactionId());
+                }
+            }
+
+            return new DisasterReplaySummary(
+                    count,
+                    seed,
+                    "6-hour sale compressed into one API call",
+                    List.of(
+                            "credit card primary PSP degraded from simulated hour 2 to 4",
+                            "PIX primary PSP degraded from simulated hour 3 to 4.5",
+                            "boleto PSP remains healthy",
+                            "backup PSPs remain healthy so retry orchestration can recover revenue"
+                    ),
+                    sampleIds,
+                    recoveryReportService.buildReport()
+            );
+        } finally {
+            setPspMode("card-primary", PspMode.HEALTHY);
+            setPspMode("card-backup", PspMode.HEALTHY);
+            setPspMode("pix-primary", PspMode.HEALTHY);
+            setPspMode("pix-backup", PspMode.HEALTHY);
+            setPspMode("boleto-primary", PspMode.HEALTHY);
+        }
+    }
+
+    private void applyLojaVelozPspModes(double saleHour) {
+        setPspMode("card-primary", saleHour >= 2.0 && saleHour < 4.0 ? PspMode.DEGRADED : PspMode.HEALTHY);
+        setPspMode("pix-primary", saleHour >= 3.0 && saleHour < 4.5 ? PspMode.DEGRADED : PspMode.HEALTHY);
+        setPspMode("card-backup", PspMode.HEALTHY);
+        setPspMode("pix-backup", PspMode.HEALTHY);
+        setPspMode("boleto-primary", PspMode.HEALTHY);
+    }
+
+    private void setPspMode(String pspId, PspMode mode) {
+        pspRegistry.findById(pspId).ifPresent(psp -> psp.setMode(mode));
     }
 
     private PaymentMethod paymentMethod(Random random) {

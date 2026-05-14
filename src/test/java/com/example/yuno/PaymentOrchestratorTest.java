@@ -1,6 +1,7 @@
 package com.example.yuno;
 
 import com.example.yuno.metrics.RecoveryReportService;
+import com.example.yuno.metrics.PspHealthService;
 import com.example.yuno.model.FailureCode;
 import com.example.yuno.model.PaymentMethod;
 import com.example.yuno.model.PaymentRequest;
@@ -13,6 +14,7 @@ import com.example.yuno.orchestrator.RetryPolicy;
 import com.example.yuno.psp.PspClient;
 import com.example.yuno.psp.PspMode;
 import com.example.yuno.psp.PspRegistry;
+import com.example.yuno.store.EventStore;
 import com.example.yuno.store.TransactionStore;
 import org.junit.jupiter.api.Test;
 
@@ -91,7 +93,13 @@ class PaymentOrchestratorTest {
     }
 
     private PaymentOrchestrator orchestrator(TransactionStore store, PspClient... psps) {
-        return new PaymentOrchestrator(new PspRegistry(List.of(psps)), store, new RetryPolicy());
+        return new PaymentOrchestrator(
+                new PspRegistry(List.of(psps)),
+                store,
+                new RetryPolicy(),
+                new EventStore(),
+                new PspHealthService(store)
+        );
     }
 
     private PaymentRequest request(String orderId, String idempotencyKey) {

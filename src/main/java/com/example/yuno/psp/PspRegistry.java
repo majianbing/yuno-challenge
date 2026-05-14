@@ -49,6 +49,10 @@ public class PspRegistry {
                 .toList();
     }
 
+    public List<PspClient> all() {
+        return psps;
+    }
+
     public Optional<PspClient> findById(String pspId) {
         return Optional.ofNullable(pspsById.get(pspId));
     }

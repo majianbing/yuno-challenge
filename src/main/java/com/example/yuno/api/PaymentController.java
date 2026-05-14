@@ -5,10 +5,12 @@ import com.example.yuno.model.PaymentRequest;
 import com.example.yuno.model.PaymentResponse;
 import com.example.yuno.model.RecoveryReport;
 import com.example.yuno.model.TransactionDetailResponse;
+import com.example.yuno.model.TransactionEvent;
 import com.example.yuno.model.TransactionPageResponse;
 import com.example.yuno.model.TransactionRecord;
 import com.example.yuno.model.TransactionSummaryResponse;
 import com.example.yuno.orchestrator.PaymentOrchestrator;
+import com.example.yuno.store.EventStore;
 import com.example.yuno.store.TransactionStore;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
@@ -29,15 +31,18 @@ public class PaymentController {
     private final PaymentOrchestrator orchestrator;
     private final TransactionStore transactionStore;
     private final RecoveryReportService recoveryReportService;
+    private final EventStore eventStore;
 
     public PaymentController(
             PaymentOrchestrator orchestrator,
             TransactionStore transactionStore,
-            RecoveryReportService recoveryReportService
+            RecoveryReportService recoveryReportService,
+            EventStore eventStore
     ) {
         this.orchestrator = orchestrator;
         this.transactionStore = transactionStore;
         this.recoveryReportService = recoveryReportService;
+        this.eventStore = eventStore;
     }
 
     @PostMapping("/authorize")
@@ -81,6 +86,19 @@ public class PaymentController {
         return transactionStore.findById(transactionId)
                 .map(TransactionDetailResponse::from)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "transaction not found"));
+    }
+
+    @GetMapping("/transactions/{transactionId}/events")
+    public List<TransactionEvent> transactionEvents(@PathVariable String transactionId) {
+        if (transactionStore.findById(transactionId).isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "transaction not found");
+        }
+        return eventStore.findByTransactionId(transactionId);
+    }
+
+    @GetMapping("/events")
+    public List<TransactionEvent> events() {
+        return eventStore.findAll();
     }
 
     @GetMapping("/recovery-report")
